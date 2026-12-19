@@ -1683,6 +1683,7 @@ flowoplib_createfile(threadflow_t *threadflow, flowop_t *flowop)
 static int
 flowoplib_deletefile(threadflow_t *threadflow, flowop_t *flowop)
 {
+	fs_shard_t *sh;
 	filesetentry_t *file;
 	fileset_t *fileset;
 	char path[MAXPATHLEN];
@@ -1723,26 +1724,37 @@ flowoplib_deletefile(threadflow_t *threadflow, flowop_t *flowop)
 	if (file == NULL) {
 		int err;
 
-		/* pick arbitrary, existing (allocated) file */
-		if ((err = flowoplib_pickfile(&file, flowop,
-		    FILESET_PICKEXISTS, 0)) != FILEBENCH_OK) {
-			filebench_log(LOG_DEBUG_SCRIPT,
-			    "flowop %s failed to pick file", flowop->fo_name);
-			return (err);
+		/*
+		 * pick arbitrary, existing (allocated) file. Skipping a delete
+		 * because the file is open would shrink the pool of free
+		 * entries that createfile needs, so try another file instead.
+		 */
+		for (int tries = 0; ; tries++) {
+			if ((err = flowoplib_pickfile(&file, flowop,
+			    FILESET_PICKEXISTS, 0)) != FILEBENCH_OK) {
+				filebench_log(LOG_DEBUG_SCRIPT,
+				    "flowop %s failed to pick file",
+				    flowop->fo_name);
+				return (err);
+			}
+			if (file->fse_open_cnt == 0 || fd > 0 ||
+			    flowop->fo_fileindex || tries >= 64)
+				break;
+			fileset_unbusy(file, FALSE, FALSE, 0);
 		}
 	} else {
 		/* delete specific file. wait for it to be non-busy */
-		(void) ipc_mutex_lock(&fileset->fs_pick_lock);
+		sh = &fileset->fs_shard[file->fse_index % FS_NSHARDS];
+		(void) ipc_mutex_lock(&sh->lock);
 		while (file->fse_flags & FSE_BUSY) {
 			file->fse_flags |= FSE_THRD_WAITNG;
-			(void) pthread_cond_wait(&fileset->fs_thrd_wait_cv,
-			    &fileset->fs_pick_lock);
+			(void) pthread_cond_wait(&sh->thrd_wait_cv,
+			    &sh->lock);
 		}
 
 		/* File now available, grab it for deletion */
 		file->fse_flags |= FSE_BUSY;
-		fileset->fs_idle_files--;
-		(void) ipc_mutex_unlock(&fileset->fs_pick_lock);
+		(void) ipc_mutex_unlock(&sh->lock);
 	}
 
 	/* don't delete if anyone (other than me) has file open */
@@ -1874,6 +1886,7 @@ flowoplib_fsyncset(threadflow_t *threadflow, flowop_t *flowop)
 static int
 flowoplib_closefile(threadflow_t *threadflow, flowop_t *flowop)
 {
+	fs_shard_t *sh;
 	filesetentry_t *file;
 	fileset_t *fileset;
 	int fd;
@@ -1891,21 +1904,18 @@ flowoplib_closefile(threadflow_t *threadflow, flowop_t *flowop)
 	fileset = file->fse_fileset;
 
 	/* Wait for it to be non-busy */
-	(void) ipc_mutex_lock(&fileset->fs_pick_lock);
+	sh = &fileset->fs_shard[file->fse_index % FS_NSHARDS];
+	(void) ipc_mutex_lock(&sh->lock);
 	while (file->fse_flags & FSE_BUSY) {
 		file->fse_flags |= FSE_THRD_WAITNG;
-		(void) pthread_cond_wait(&fileset->fs_thrd_wait_cv,
-		    &fileset->fs_pick_lock);
+		(void) pthread_cond_wait(&sh->thrd_wait_cv,
+		    &sh->lock);
 	}
 
 	/* File now available, grab it for closing */
 	file->fse_flags |= FSE_BUSY;
 
-	/* if last open, set declare idle */
-	if (file->fse_open_cnt == 1)
-		fileset->fs_idle_files--;
-
-	(void) ipc_mutex_unlock(&fileset->fs_pick_lock);
+	(void) ipc_mutex_unlock(&sh->lock);
 
 	/* Measure time to close */
 	flowop_beginop(threadflow, flowop);
