@@ -508,68 +508,35 @@ fileset_openfile(fb_fdesc_t *fdesc, fileset_t *fileset,
  * use.
  */
 static void
+fileset_drain(avl_tree_t *src, avl_tree_t *dst)
+{
+	filesetentry_t *entry;
+
+	while ((entry = (filesetentry_t *)avl_first(src)) != NULL) {
+		entry->fse_flags |= FSE_FREE;
+		entry->fse_open_cnt = 0;
+		fileset_move_entry(src, dst, entry);
+	}
+}
+
+static void
 fileset_pickreset(fileset_t *fileset, int entry_type)
 {
-	filesetentry_t	*entry;
+	int i;
 
-	switch (entry_type & FILESET_PICKMASK) {
-	case FILESET_PICKFILE:
-		entry = (filesetentry_t *)avl_first(&fileset->fs_noex_files);
+	for (i = 0; i < FS_NSHARDS; i++) {
+		fs_shard_t *sh = &fileset->fs_shard[i];
 
-		/* make sure non-existing files are marked free */
-		while (entry) {
-			entry->fse_flags |= FSE_FREE;
-			entry->fse_open_cnt = 0;
-			fileset_move_entry(&fileset->fs_noex_files,
-			    &fileset->fs_free_files, entry);
-			entry =  AVL_NEXT(&fileset->fs_noex_files, entry);
+		switch (entry_type & FILESET_PICKMASK) {
+		case FILESET_PICKFILE:
+			fileset_drain(&sh->fs_noex_files, &sh->fs_free_files);
+			fileset_drain(&sh->fs_exist_files, &sh->fs_free_files);
+			break;
+		case FILESET_PICKLEAFDIR:
+			fileset_drain(&sh->fs_noex_leaf_dirs, &sh->fs_free_leaf_dirs);
+			fileset_drain(&sh->fs_exist_leaf_dirs, &sh->fs_free_leaf_dirs);
+			break;
 		}
-
-		/* free up any existing files */
-		entry = (filesetentry_t *)avl_first(&fileset->fs_exist_files);
-
-		while (entry) {
-			entry->fse_flags |= FSE_FREE;
-			entry->fse_open_cnt = 0;
-			fileset_move_entry(&fileset->fs_exist_files,
-			    &fileset->fs_free_files, entry);
-
-			entry =  AVL_NEXT(&fileset->fs_exist_files, entry);
-		}
-
-		break;
-
-	case FILESET_PICKDIR:
-		/* nothing to reset, as all (sub)dirs always exist */
-		break;
-
-	case FILESET_PICKLEAFDIR:
-		entry = (filesetentry_t *)
-		    avl_first(&fileset->fs_noex_leaf_dirs);
-
-		/* make sure non-existing leaf dirs are marked free */
-		while (entry) {
-			entry->fse_flags |= FSE_FREE;
-			entry->fse_open_cnt = 0;
-			fileset_move_entry(&fileset->fs_noex_leaf_dirs,
-			    &fileset->fs_free_leaf_dirs, entry);
-			entry =  AVL_NEXT(&fileset->fs_noex_leaf_dirs, entry);
-		}
-
-		/* free up any existing leaf dirs */
-		entry = (filesetentry_t *)
-		    avl_first(&fileset->fs_exist_leaf_dirs);
-
-		while (entry) {
-			entry->fse_flags |= FSE_FREE;
-			entry->fse_open_cnt = 0;
-			fileset_move_entry(&fileset->fs_exist_leaf_dirs,
-			    &fileset->fs_free_leaf_dirs, entry);
-
-			entry =  AVL_NEXT(&fileset->fs_exist_leaf_dirs, entry);
-		}
-
-		break;
 	}
 }
 
@@ -616,192 +583,92 @@ fileset_find_entry(avl_tree_t *atp, uint_t index)
 filesetentry_t *
 fileset_pick(fileset_t *fileset, int flags, int tid, int index)
 {
-	filesetentry_t *entry = NULL;
-	filesetentry_t *start_point;
-	avl_tree_t *atp = NULL;
-	fbint_t max_entries = 0;
+	static __thread uint32_t seed;
+	int type = flags & FILESET_PICKMASK;
+	uint64_t want = index;
+	uint_t first, i;
 
-	(void) ipc_mutex_lock(&fileset->fs_pick_lock);
-
-	/* see if we have to wait for available files or directories */
-	switch (flags & FILESET_PICKMASK) {
-	case FILESET_PICKFILE:
-
-		filebench_log(LOG_DEBUG_SCRIPT, "Picking file");
-
-		if (fileset->fs_filelist == NULL)
-			goto empty;
-
-		while (fileset->fs_idle_files == 0) {
-			(void) pthread_cond_wait(&fileset->fs_idle_files_cv,
-			    &fileset->fs_pick_lock);
-		}
-
-		max_entries = fileset->fs_constentries;
-		if (flags & FILESET_PICKUNIQUE) {
-			filebench_log(LOG_DEBUG_SCRIPT, "Picking unique");
-			atp = &fileset->fs_free_files;
-		} else if (flags & FILESET_PICKNOEXIST) {
-			filebench_log(LOG_DEBUG_SCRIPT, "Picking not existing");
-			atp = &fileset->fs_noex_files;
-		} else {
-			filebench_log(LOG_DEBUG_SCRIPT, "Picking existing");
-			atp = &fileset->fs_exist_files;
-		}
-		break;
-
-	case FILESET_PICKDIR:
-
-		filebench_log(LOG_DEBUG_SCRIPT, "Picking directory");
-
-		if (fileset->fs_dirlist == NULL)
-			goto empty;
-
-		while (fileset->fs_idle_dirs == 0) {
-			(void) pthread_cond_wait(&fileset->fs_idle_dirs_cv,
-			    &fileset->fs_pick_lock);
-		}
-
-		max_entries = 1;
-		atp = &fileset->fs_dirs;
-		break;
-
-	case FILESET_PICKLEAFDIR:
-
-		filebench_log(LOG_DEBUG_SCRIPT, "Picking leaf directory");
-
-		if (fileset->fs_leafdirlist == NULL)
-			goto empty;
-
-		while (fileset->fs_idle_leafdirs == 0) {
-			(void) pthread_cond_wait(&fileset->fs_idle_leafdirs_cv,
-			    &fileset->fs_pick_lock);
-		}
-
-		max_entries = fileset->fs_constleafdirs;
-		if (flags & FILESET_PICKUNIQUE) {
-			atp = &fileset->fs_free_leaf_dirs;
-		} else if (flags & FILESET_PICKNOEXIST) {
-			atp = &fileset->fs_noex_leaf_dirs;
-		} else {
-			atp = &fileset->fs_exist_leaf_dirs;
-		}
-		break;
-	}
-
-	/* see if asking for impossible */
-	if (avl_is_empty(atp)) {
-		filebench_log(LOG_DEBUG_SCRIPT, "atp is empty");
-		goto empty;
-	}
+	if ((type == FILESET_PICKFILE && fileset->fs_filelist == NULL) ||
+	    (type == FILESET_PICKDIR && fileset->fs_dirlist == NULL) ||
+	    (type == FILESET_PICKLEAFDIR && fileset->fs_leafdirlist == NULL))
+		return (NULL);
 
 	if (flags & FILESET_PICKUNIQUE) {
-		uint64_t  index64;
-
-		/*
-		 * pick at random from free list in order to
-		 * distribute initially allocated files more
-		 * randomly on storage media. Use uniform
-		 * random number generator to select index
-		 * if it is not supplied with pick call.
-		 */
-		if (index) {
-			index64 = index;
-		} else {
-			fb_random64(&index64, max_entries, 0, NULL);
-		}
-
-		entry = fileset_find_entry(atp, (int)index64);
-
-		if (entry == NULL)
-			goto empty;
-
+		if (!index)
+			fb_random64(&want, type == FILESET_PICKLEAFDIR ?
+			    fileset->fs_constleafdirs : fileset->fs_constentries,
+			    0, NULL);
+		first = want % FS_NSHARDS;
 	} else if (flags & FILESET_PICKBYINDEX) {
-		/* pick by supplied index */
-		entry = fileset_find_entry(atp, index);
-
+		first = want % FS_NSHARDS;
 	} else {
-		/* pick in rotation */
-		switch (flags & FILESET_PICKMASK) {
-		case FILESET_PICKFILE:
-			if (flags & FILESET_PICKNOEXIST) {
-				entry = fileset_find_entry(atp,
-				    fileset->fs_file_nerotor);
-				fileset->fs_file_nerotor =
-				    entry->fse_index + 1;
-			} else {
-				entry = fileset_find_entry(atp,
-				    fileset->fs_file_exrotor[tid]);
-				fileset->fs_file_exrotor[tid] =
-				    entry->fse_index + 1;
-			}
-			break;
-
-		case FILESET_PICKDIR:
-			entry = fileset_find_entry(atp, fileset->fs_dirrotor);
-			fileset->fs_dirrotor = entry->fse_index + 1;
-			break;
-
-		case FILESET_PICKLEAFDIR:
-			if (flags & FILESET_PICKNOEXIST) {
-				entry = fileset_find_entry(atp,
-				    fileset->fs_leafdir_nerotor);
-				fileset->fs_leafdir_nerotor =
-				    entry->fse_index + 1;
-			} else {
-				entry = fileset_find_entry(atp,
-				    fileset->fs_leafdir_exrotor);
-				fileset->fs_leafdir_exrotor =
-				    entry->fse_index + 1;
-			}
-			break;
-		}
+		/*
+		 * Choose the starting shard at random (thread-local xorshift).
+		 * A plain counter can fall into step with a repeating flowop
+		 * loop and restrict some operations to a subset of the files.
+		 */
+		if (seed == 0)
+			seed = 2654435761u * ((uint32_t)tid + 1) | 1;
+		seed ^= seed << 13;
+		seed ^= seed >> 17;
+		seed ^= seed << 5;
+		first = seed % FS_NSHARDS;
 	}
 
-	if (entry == NULL)
-		goto empty;
+	/* try each shard once, holding only one lock at a time */
+	for (i = 0; i < FS_NSHARDS; i++) {
+		fs_shard_t *sh = &fileset->fs_shard[(first + i) % FS_NSHARDS];
+		filesetentry_t *entry, *start_point;
+		avl_tree_t *atp;
+		uint_t *rotor;
 
-	/* see if entry in use */
-	start_point = entry;
-	while (entry->fse_flags & FSE_BUSY) {
-
-		/* it is, so try next */
-		entry = AVL_NEXT(atp, entry);
-		if (entry == NULL)
-			entry = avl_first(atp);
-
-		/* see if we have wrapped around */
-		if ((entry == NULL) || (entry == start_point)) {
-			filebench_log(LOG_DEBUG_SCRIPT,
-			    "All %d files are busy", avl_numnodes(atp));
-			goto empty;
+		if (type == FILESET_PICKDIR) {
+			atp = &sh->fs_dirs;
+			rotor = &sh->dirrotor;
+		} else if (type == FILESET_PICKFILE) {
+			atp = (flags & FILESET_PICKUNIQUE) ? &sh->fs_free_files :
+			    (flags & FILESET_PICKNOEXIST) ? &sh->fs_noex_files :
+			    &sh->fs_exist_files;
+			rotor = (flags & FILESET_PICKNOEXIST) ?
+			    &sh->file_nerotor : &sh->file_exrotor;
+		} else {
+			atp = (flags & FILESET_PICKUNIQUE) ? &sh->fs_free_leaf_dirs :
+			    (flags & FILESET_PICKNOEXIST) ? &sh->fs_noex_leaf_dirs :
+			    &sh->fs_exist_leaf_dirs;
+			rotor = (flags & FILESET_PICKNOEXIST) ?
+			    &sh->leafdir_nerotor : &sh->leafdir_exrotor;
 		}
 
+		(void) ipc_mutex_lock(&sh->lock);
+		if (avl_is_empty(atp)) {
+			(void) ipc_mutex_unlock(&sh->lock);
+			continue;
+		}
+
+		if (flags & (FILESET_PICKUNIQUE | FILESET_PICKBYINDEX)) {
+			entry = fileset_find_entry(atp, (uint_t)want);
+		} else {
+			entry = fileset_find_entry(atp, *rotor);
+			*rotor = entry->fse_index + 1;
+		}
+
+		start_point = entry;
+		while (entry != NULL && (entry->fse_flags & FSE_BUSY)) {
+			entry = AVL_NEXT(atp, entry);
+			if (entry == NULL)
+				entry = avl_first(atp);
+			if (entry == start_point)
+				entry = NULL;
+		}
+
+		if (entry != NULL) {
+			entry->fse_flags |= FSE_BUSY;
+			(void) ipc_mutex_unlock(&sh->lock);
+			return (entry);
+		}
+		(void) ipc_mutex_unlock(&sh->lock);
 	}
 
-	/* update file or directory idle counts */
-	switch (flags & FILESET_PICKMASK) {
-	case FILESET_PICKFILE:
-		fileset->fs_idle_files--;
-		break;
-	case FILESET_PICKDIR:
-		fileset->fs_idle_dirs--;
-		break;
-	case FILESET_PICKLEAFDIR:
-		fileset->fs_idle_leafdirs--;
-		break;
-	}
-
-	/* Indicate that file or directory is now busy */
-	entry->fse_flags |= FSE_BUSY;
-
-	(void) ipc_mutex_unlock(&fileset->fs_pick_lock);
-	filebench_log(LOG_DEBUG_SCRIPT, "Picked file %s", entry->fse_path);
-	return (entry);
-
-empty:
-	filebench_log(LOG_DEBUG_SCRIPT, "No file found");
-	(void) ipc_mutex_unlock(&fileset->fs_pick_lock);
 	return (NULL);
 }
 
@@ -815,6 +682,7 @@ fileset_unbusy(filesetentry_t *entry, int update_exist,
     int new_exist_val, int open_cnt_incr)
 {
 	fileset_t *fileset = NULL;
+	fs_shard_t *sh;
 
 	if (entry)
 		fileset = entry->fse_fileset;
@@ -824,7 +692,8 @@ fileset_unbusy(filesetentry_t *entry, int update_exist,
 		return;
 	}
 
-	(void) ipc_mutex_lock(&fileset->fs_pick_lock);
+	sh = &fileset->fs_shard[entry->fse_index % FS_NSHARDS];
+	(void) ipc_mutex_lock(&sh->lock);
 
 	/* modify FSE_EXIST flag and actual dirs/files count, if requested */
 	if (update_exist) {
@@ -837,8 +706,8 @@ fileset_unbusy(filesetentry_t *entry, int update_exist,
 				switch (entry->fse_flags & FSE_TYPE_MASK) {
 				case FSE_TYPE_FILE:
 					fileset_move_entry(
-					    &fileset->fs_free_files,
-					    &fileset->fs_exist_files, entry);
+					    &sh->fs_free_files,
+					    &sh->fs_exist_files, entry);
 					break;
 
 				case FSE_TYPE_DIR:
@@ -846,8 +715,8 @@ fileset_unbusy(filesetentry_t *entry, int update_exist,
 
 				case FSE_TYPE_LEAFDIR:
 					fileset_move_entry(
-					    &fileset->fs_free_leaf_dirs,
-					    &fileset->fs_exist_leaf_dirs,
+					    &sh->fs_free_leaf_dirs,
+					    &sh->fs_exist_leaf_dirs,
 					    entry);
 					break;
 				}
@@ -859,15 +728,15 @@ fileset_unbusy(filesetentry_t *entry, int update_exist,
 				switch (entry->fse_flags & FSE_TYPE_MASK) {
 				case FSE_TYPE_FILE:
 					fileset_move_entry(
-					    &fileset->fs_noex_files,
-					    &fileset->fs_exist_files, entry);
+					    &sh->fs_noex_files,
+					    &sh->fs_exist_files, entry);
 					break;
 				case FSE_TYPE_DIR:
 					break;
 				case FSE_TYPE_LEAFDIR:
 					fileset_move_entry(
-					    &fileset->fs_noex_leaf_dirs,
-					    &fileset->fs_exist_leaf_dirs,
+					    &sh->fs_noex_leaf_dirs,
+					    &sh->fs_exist_leaf_dirs,
 					    entry);
 					break;
 				}
@@ -879,8 +748,8 @@ fileset_unbusy(filesetentry_t *entry, int update_exist,
 				switch (entry->fse_flags & FSE_TYPE_MASK) {
 				case FSE_TYPE_FILE:
 					fileset_move_entry(
-					    &fileset->fs_free_files,
-					    &fileset->fs_noex_files, entry);
+					    &sh->fs_free_files,
+					    &sh->fs_noex_files, entry);
 					break;
 
 				case FSE_TYPE_DIR:
@@ -888,8 +757,8 @@ fileset_unbusy(filesetentry_t *entry, int update_exist,
 
 				case FSE_TYPE_LEAFDIR:
 					fileset_move_entry(
-					    &fileset->fs_free_leaf_dirs,
-					    &fileset->fs_noex_leaf_dirs,
+					    &sh->fs_free_leaf_dirs,
+					    &sh->fs_noex_leaf_dirs,
 					    entry);
 					break;
 				}
@@ -900,15 +769,15 @@ fileset_unbusy(filesetentry_t *entry, int update_exist,
 				switch (entry->fse_flags & FSE_TYPE_MASK) {
 				case FSE_TYPE_FILE:
 					fileset_move_entry(
-					    &fileset->fs_exist_files,
-					    &fileset->fs_noex_files, entry);
+					    &sh->fs_exist_files,
+					    &sh->fs_noex_files, entry);
 					break;
 				case FSE_TYPE_DIR:
 					break;
 				case FSE_TYPE_LEAFDIR:
 					fileset_move_entry(
-					    &fileset->fs_exist_leaf_dirs,
-					    &fileset->fs_noex_leaf_dirs,
+					    &sh->fs_exist_leaf_dirs,
+					    &sh->fs_noex_leaf_dirs,
 					    entry);
 					break;
 				}
@@ -929,38 +798,11 @@ fileset_unbusy(filesetentry_t *entry, int update_exist,
 		if (entry->fse_flags & FSE_THRD_WAITNG) {
 			entry->fse_flags &= (~FSE_THRD_WAITNG);
 			(void) pthread_cond_broadcast(
-			    &fileset->fs_thrd_wait_cv);
-		}
-
-		/* increment idle count and signal waiting threads */
-		switch (entry->fse_flags & FSE_TYPE_MASK) {
-		case FSE_TYPE_FILE:
-			fileset->fs_idle_files++;
-			if (fileset->fs_idle_files >= 1) {
-				(void) pthread_cond_signal(
-				    &fileset->fs_idle_files_cv);
-			}
-			break;
-
-		case FSE_TYPE_DIR:
-			fileset->fs_idle_dirs++;
-			if (fileset->fs_idle_dirs >= 1) {
-				(void) pthread_cond_signal(
-				    &fileset->fs_idle_dirs_cv);
-			}
-			break;
-
-		case FSE_TYPE_LEAFDIR:
-			fileset->fs_idle_leafdirs++;
-			if (fileset->fs_idle_leafdirs >= 1) {
-				(void) pthread_cond_signal(
-				    &fileset->fs_idle_leafdirs_cv);
-			}
-			break;
+			    &sh->thrd_wait_cv);
 		}
 	}
 
-	(void) ipc_mutex_unlock(&fileset->fs_pick_lock);
+	(void) ipc_mutex_unlock(&sh->lock);
 }
 
 /*
@@ -1250,7 +1092,8 @@ static void
 fileset_insfilelist(fileset_t *fileset, filesetentry_t *entry)
 {
 	entry->fse_flags = FSE_TYPE_FILE | FSE_FREE;
-	avl_add(&fileset->fs_free_files, entry);
+	avl_add(&fileset->fs_shard[entry->fse_index % FS_NSHARDS].fs_free_files,
+	    entry);
 
 	if (fileset->fs_filelist == NULL) {
 		fileset->fs_filelist = entry;
@@ -1269,7 +1112,8 @@ static void
 fileset_insdirlist(fileset_t *fileset, filesetentry_t *entry)
 {
 	entry->fse_flags = FSE_TYPE_DIR | FSE_EXISTS;
-	avl_add(&fileset->fs_dirs, entry);
+	avl_add(&fileset->fs_shard[entry->fse_index % FS_NSHARDS].fs_dirs,
+	    entry);
 
 	if (fileset->fs_dirlist == NULL) {
 		fileset->fs_dirlist = entry;
@@ -1288,7 +1132,8 @@ static void
 fileset_insleafdirlist(fileset_t *fileset, filesetentry_t *entry)
 {
 	entry->fse_flags = FSE_TYPE_LEAFDIR | FSE_FREE;
-	avl_add(&fileset->fs_free_leaf_dirs, entry);
+	avl_add(&fileset->fs_shard[entry->fse_index % FS_NSHARDS].fs_free_leaf_dirs,
+	    entry);
 
 	if (fileset->fs_leafdirlist == NULL) {
 		fileset->fs_leafdirlist = entry;
@@ -1590,23 +1435,31 @@ fileset_populate(fileset_t *fileset)
 	    ipc_mutexattr(IPC_MUTEX_NORMAL));
 	(void) pthread_mutex_init(&fileset->fs_histo_lock,
 	    ipc_mutexattr(IPC_MUTEX_NORMAL));
-	(void) pthread_cond_init(&fileset->fs_thrd_wait_cv, ipc_condattr());
 
-	/* Initialize avl btrees */
-	avl_create(&(fileset->fs_free_files), fileset_entry_compare,
-	    sizeof (filesetentry_t), FSE_OFFSETOF(fse_link));
-	avl_create(&(fileset->fs_noex_files), fileset_entry_compare,
-	    sizeof (filesetentry_t), FSE_OFFSETOF(fse_link));
-	avl_create(&(fileset->fs_exist_files), fileset_entry_compare,
-	    sizeof (filesetentry_t), FSE_OFFSETOF(fse_link));
-	avl_create(&(fileset->fs_free_leaf_dirs), fileset_entry_compare,
-	    sizeof (filesetentry_t), FSE_OFFSETOF(fse_link));
-	avl_create(&(fileset->fs_noex_leaf_dirs), fileset_entry_compare,
-	    sizeof (filesetentry_t), FSE_OFFSETOF(fse_link));
-	avl_create(&(fileset->fs_exist_leaf_dirs), fileset_entry_compare,
-	    sizeof (filesetentry_t), FSE_OFFSETOF(fse_link));
-	avl_create(&(fileset->fs_dirs), fileset_entry_compare,
-	    sizeof (filesetentry_t), FSE_OFFSETOF(fse_link));
+	/* Initialize the shards */
+	for (int i = 0; i < FS_NSHARDS; i++) {
+		fs_shard_t *sh = &fileset->fs_shard[i];
+
+		(void) pthread_mutex_init(&sh->lock,
+		    ipc_mutexattr(IPC_MUTEX_NORMAL));
+		(void) pthread_cond_init(&sh->thrd_wait_cv, ipc_condattr());
+		avl_create(&sh->fs_free_files, fileset_entry_compare,
+		    sizeof (filesetentry_t), FSE_OFFSETOF(fse_link));
+		avl_create(&sh->fs_exist_files, fileset_entry_compare,
+		    sizeof (filesetentry_t), FSE_OFFSETOF(fse_link));
+		avl_create(&sh->fs_noex_files, fileset_entry_compare,
+		    sizeof (filesetentry_t), FSE_OFFSETOF(fse_link));
+		avl_create(&sh->fs_free_leaf_dirs, fileset_entry_compare,
+		    sizeof (filesetentry_t), FSE_OFFSETOF(fse_link));
+		avl_create(&sh->fs_exist_leaf_dirs, fileset_entry_compare,
+		    sizeof (filesetentry_t), FSE_OFFSETOF(fse_link));
+		avl_create(&sh->fs_noex_leaf_dirs, fileset_entry_compare,
+		    sizeof (filesetentry_t), FSE_OFFSETOF(fse_link));
+		avl_create(&sh->fs_dirs, fileset_entry_compare,
+		    sizeof (filesetentry_t), FSE_OFFSETOF(fse_link));
+		sh->file_exrotor = sh->file_nerotor = sh->dirrotor = 0;
+		sh->leafdir_exrotor = sh->leafdir_nerotor = 0;
+	}
 
 	/* is dirwidth a random variable? */
 	if (AVD_IS_RANDOM(fileset->fs_dirwidth)) {

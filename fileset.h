@@ -77,6 +77,28 @@ typedef struct filesetentry {
 #define	FILESET_IS_RAW_DEV  0x01 /* fileset is a raw device */
 #define	FILESET_IS_FILE	    0x02 /* Fileset is emulating a single file */
 
+/*
+ * The pick state is split into FS_NSHARDS independent shards to avoid a
+ * single per-fileset lock. Entry i always lives in shard i % FS_NSHARDS.
+ */
+#ifndef FS_NSHARDS
+#define	FS_NSHARDS	64
+#endif
+
+typedef struct fs_shard {
+	pthread_mutex_t	lock;
+	pthread_cond_t	thrd_wait_cv;	/* wait for a busy entry */
+	avl_tree_t	fs_free_files;
+	avl_tree_t	fs_exist_files;
+	avl_tree_t	fs_noex_files;
+	avl_tree_t	fs_free_leaf_dirs;
+	avl_tree_t	fs_exist_leaf_dirs;
+	avl_tree_t	fs_noex_leaf_dirs;
+	avl_tree_t	fs_dirs;
+	uint_t		file_exrotor, file_nerotor, dirrotor;
+	uint_t		leafdir_exrotor, leafdir_nerotor;
+} __attribute__((aligned(64))) fs_shard_t;
+
 typedef struct fileset {
 	struct fileset	*fs_next;	/* Next in list */
 	avd_t		fs_name;	/* Name */
@@ -117,16 +139,8 @@ typedef struct fileset {
 	int64_t		fs_idle_leafdirs; /* number of dirs NOT busy */
 	pthread_cond_t	fs_idle_leafdirs_cv; /* idle dirs condition variable */
 
+	fs_shard_t	fs_shard[FS_NSHARDS];
 	pthread_mutex_t	fs_pick_lock;	/* per fileset "pick" function lock */
-	pthread_cond_t	fs_thrd_wait_cv; /* per fileset file busy wait cv */
-	avl_tree_t	fs_free_files;	/* btree of free files */
-	avl_tree_t	fs_exist_files;	/* btree of files on device */
-	avl_tree_t	fs_noex_files;	/* btree of files NOT on device */
-	avl_tree_t	fs_dirs;	/* btree of internal dirs */
-	avl_tree_t	fs_free_leaf_dirs; /* btree of free leaf dirs */
-	avl_tree_t	fs_exist_leaf_dirs; /* btree of leaf dirs on device */
-	avl_tree_t	fs_noex_leaf_dirs;  /* btree of leaf dirs NOT */
-					    /* currently on device */
 	filesetentry_t	*fs_filelist;	/* List of files */
 	uint_t		fs_file_exrotor[FSE_MAXTID];	/* next file to */
 							/* select */
